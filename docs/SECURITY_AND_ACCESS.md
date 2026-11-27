@@ -1,6 +1,6 @@
 # Security and access
 
-Guide version: **0.17.1**
+Guide version: **0.17.2**
 
 ## Autonomous security model
 

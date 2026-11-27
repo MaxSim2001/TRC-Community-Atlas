@@ -1,6 +1,6 @@
 # TRC Community Atlas user guide
 
-Guide version: **0.17.1**
+Guide version: **0.17.2**
 
 ## Monitor public TLS certificates
 

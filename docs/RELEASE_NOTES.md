@@ -1,5 +1,16 @@
 # TRC Community Atlas release notes
 
+## 0.17.2 — Automatic Domain Tracker due dates
+
+- Added a local Domain Tracker scheduler that advances an expiration by one
+  calendar year when `Automatic renewal` is `Yes` and ten days or fewer remain.
+- Catch-up safely advances already expired dates to the next future renewal
+  cycle while leaving archived, manual, unconfirmed, and invalid records alone.
+- Preserved the previous date in record history and added a dedicated audit
+  event with the old date, new date, organization, and number of years advanced.
+- Clarified that Atlas updates documentation only: it does not contact a
+  registrar, submit a payment, or guarantee an external renewal.
+
 ## 0.17.1 — Larger configuration attachments
 
 - Increased the decoded attachment limit from 8 MB to 20 MB and adjusted the

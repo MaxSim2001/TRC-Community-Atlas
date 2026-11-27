@@ -94,11 +94,11 @@ test("release documentation covers the current release and the 0.17.0 workflows"
     readFile(path.join(root, "docs", "USER_GUIDE.md"), "utf8"),
     readFile(path.join(root, "public", "assets", "help-content.js"), "utf8"),
   ]);
-  assert.match(readme, /Current version: \*\*0\.17\.1\*\*/);
-  assert.match(notes, /0\.17\.1 — Larger configuration attachments/);
+  assert.match(readme, /Current version: \*\*0\.17\.2\*\*/);
+  assert.match(notes, /0\.17\.2 — Automatic Domain Tracker due dates/);
   assert.match(notes, /0\.17\.0 — Personal productivity and client reporting/);
   assert.match(guide, /Personal workspace and action center/);
-  assert.match(help, /Version 0\.17\.1/);
+  assert.match(help, /Version 0\.17\.2/);
   assert.match(help, /Version 0\.17\.0/);
 });
 

@@ -56,7 +56,7 @@ const MFA_IP_LIMIT = 30;
 const MFA_CHALLENGE_LIMIT = 5;
 const MFA_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([".pdf", ".txt", ".md", ".csv", ".json", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".docx", ".xlsx", ".pptx", ".zip", ".7z", ".conf", ".ovpn", ".cfg", ".ini", ".yaml", ".yml", ".toml", ".xml", ".cnf", ".properties"]);
-const ATLAS_VERSION = "0.17.1";
+const ATLAS_VERSION = "0.17.2";
 const SSL_TRACKER_MAX_HOSTS = 20;
 const SSL_TRACKER_NORMAL_INTERVAL_MS = 5 * 24 * 60 * 60 * 1000;
 const SSL_TRACKER_URGENT_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -713,6 +713,65 @@ function safeIsoDate(value) {
   return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
 }
 
+function parseCalendarDate(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ""));
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null;
+  return date;
+}
+
+function addCalendarYear(date) {
+  const nextYear = date.getUTCFullYear() + 1;
+  const month = date.getUTCMonth();
+  const day = date.getUTCDate();
+  const lastDay = new Date(Date.UTC(nextYear, month + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(nextYear, month, Math.min(day, lastDay)));
+}
+
+export function applyAutomaticDomainRenewals(workspace, { now = Date.now(), leadDays = 10 } = {}) {
+  if (!workspace || !Array.isArray(workspace.moduleRecords)) return [];
+  const current = new Date(now);
+  if (!Number.isFinite(current.getTime())) return [];
+  const safeLeadDays = Math.min(Math.max(Math.trunc(Number(leadDays)) || 0, 0), 365);
+  const today = Date.UTC(current.getFullYear(), current.getMonth(), current.getDate());
+  const cutoff = today + (safeLeadDays * 86400000);
+  const changedAt = current.toISOString();
+  const changes = [];
+  for (const record of workspace.moduleRecords) {
+    if (record?.moduleId !== "domain-tracker" || record.status === "archived" || record.details?.autoRenew !== "Oui") continue;
+    let expiration = parseCalendarDate(record.expiresOn);
+    if (!expiration || expiration.getTime() > cutoff) continue;
+    const previousExpiresOn = record.expiresOn;
+    let yearsAdvanced = 0;
+    while (expiration.getTime() <= cutoff && yearsAdvanced < 100) {
+      expiration = addCalendarYear(expiration);
+      yearsAdvanced += 1;
+    }
+    if (!yearsAdvanced || expiration.getTime() <= cutoff) continue;
+    const nextExpiresOn = expiration.toISOString().slice(0, 10);
+    record.expiresOn = nextExpiresOn;
+    record.updatedAt = changedAt.slice(0, 10);
+    record.details = {
+      ...(record.details || {}),
+      autoRenewedAt: changedAt,
+      autoRenewedFrom: previousExpiresOn,
+    };
+    changes.push({
+      id: record.id,
+      title: String(record.title || ""),
+      organizationId: String(record.organizationId || ""),
+      previousExpiresOn,
+      nextExpiresOn,
+      yearsAdvanced,
+    });
+  }
+  return changes;
+}
+
 function encryptPayload(value, key) {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", key, iv);
@@ -980,6 +1039,8 @@ export function createAtlasServer(options = {}) {
   let backupTimer = null;
   let certificateCheckRunning = false;
   let certificateTimer = null;
+  let domainRenewalRunning = false;
+  let domainRenewalTimer = null;
   let lastReleaseCheck = null;
   let authRateLimitKey;
   let authRateLimits = { schemaVersion: 1, entries: {} };
@@ -1931,6 +1992,34 @@ export function createAtlasServer(options = {}) {
       });
     } finally {
       certificateCheckRunning = false;
+    }
+  }
+
+  async function runScheduledDomainRenewalsIfDue() {
+    if (domainRenewalRunning) return;
+    domainRenewalRunning = true;
+    let webhookPayload = null;
+    try {
+      await enqueueWrite(async () => {
+        const store = await getStore();
+        const current = store.readDocument();
+        if (!current) return;
+        const nextData = structuredClone(current.data);
+        const changes = applyAutomaticDomainRenewals(nextData, { now: sessionNow(), leadDays: 10 });
+        if (!changes.length || !validateWorkspace(nextData)) return;
+        const nextDocument = store.commitDocument(current.revision, nextData, "Atlas · Domain Tracker", `domain-auto-renewed:${changes.length}`);
+        await mirrorStore(store, nextDocument);
+        store.insertAudit({
+          actor: "Atlas · Domain Tracker",
+          action: "domain-auto-renewals-applied",
+          workspaceRevision: nextDocument.revision,
+          details: { leadDays: 10, records: changes.slice(0, 100) },
+        });
+        webhookPayload = { revision: nextDocument.revision, actor: "Atlas · Domain Tracker", records: changes.length };
+      });
+      if (webhookPayload) void dispatchLocalWebhooks("workspace.updated", webhookPayload).catch(() => {});
+    } finally {
+      domainRenewalRunning = false;
     }
   }
 
@@ -3583,6 +3672,7 @@ export function createAtlasServer(options = {}) {
     sessions.clear();
     if (backupTimer) clearInterval(backupTimer);
     if (certificateTimer) clearInterval(certificateTimer);
+    if (domainRenewalTimer) clearInterval(domainRenewalTimer);
     if (storePromise) void storePromise.then((store) => store.close()).catch(() => {});
   });
   server.on("listening", () => {
@@ -3599,6 +3689,11 @@ export function createAtlasServer(options = {}) {
     }, Number(options.certificateSchedulerIntervalMs) || 60 * 60 * 1000);
     certificateTimer.unref?.();
     void runScheduledCertificateChecksIfDue().catch((error) => console.error("[atlas] Le démarrage du suivi SSL a échoué :", error.message));
+    domainRenewalTimer = setInterval(() => {
+      void runScheduledDomainRenewalsIfDue().catch((error) => console.error("[atlas] Le renouvellement planifié des domaines a échoué :", error.message));
+    }, Number(options.domainRenewalSchedulerIntervalMs) || 60 * 60 * 1000);
+    domainRenewalTimer.unref?.();
+    void runScheduledDomainRenewalsIfDue().catch((error) => console.error("[atlas] Le démarrage du suivi des domaines a échoué :", error.message));
   });
   return server;
 }
